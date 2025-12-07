@@ -1,0 +1,20 @@
+# ROS 2 build files
+build/
+install/
+log/
+src/*/build/
+src/*/install/
+src/*/log/
+
+# Python compiled files
+__pycache__/
+*.pyc
+*.o
+*.so
+
+# IDE Files
+.vscode/
+.idea/
+
+# Results (to be ignored)
+results/*
