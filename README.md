@@ -44,17 +44,17 @@ results/segmentation_result.png
 
 ## 4. How to Run
 
-### Step 1 — Generate the dataset
+### Step 1 - Generate the dataset
 
 python3 generate_lidar_pcd.py
 
 
-### Step 2 — Build and run the pipeline
+### Step 2 - Build and run the pipeline
 
 docker compose up --build
 
 
-### Step 3 — View results
+### Step 3 - View results
 
 results/segmentation_result.png
 
@@ -71,4 +71,5 @@ docker compose up --build
 
 
 No additional dependencies are required outside Docker.
+
 
