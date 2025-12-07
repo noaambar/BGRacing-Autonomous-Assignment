@@ -44,10 +44,6 @@ class ObstacleDetector(Node):
         )
 
     def numpy_to_pc2(self, points_xyz: np.ndarray, frame_id: str) -> PointCloud2:
-        """
-        ממיר Nx3 numpy array להודעת PointCloud2 (x,y,z כ־float32).
-        אם המערך ריק → תחזיר הודעה ריקה עם width=0.
-        """
         msg = PointCloud2()
 
         header = Header()
@@ -284,3 +280,4 @@ def main(args=None):
 
 if __name__ == "__main__":
     main()
+
