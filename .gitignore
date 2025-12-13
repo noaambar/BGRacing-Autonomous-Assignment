@@ -1,20 +1,14 @@
-# ROS 2 build files
+# Runtime artifacts
+shared/
+results/
+*.npy
+*.png
+
+# Python
+__pycache__/
+*.pyc
+
+# ROS / colcon
 build/
 install/
 log/
-src/*/build/
-src/*/install/
-src/*/log/
-
-# Python compiled files
-__pycache__/
-*.pyc
-*.o
-*.so
-
-# IDE Files
-.vscode/
-.idea/
-
-# Results (to be ignored)
-results/*

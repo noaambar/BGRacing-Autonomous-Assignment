@@ -3,7 +3,7 @@ import numpy as np
 import open3d as o3d
 
 import matplotlib
-matplotlib.use("Agg") 
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 import rclpy
@@ -12,7 +12,6 @@ from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Header
 
 SHARED_NPY_PATH = "/app/shared/raw_pointcloud.npy"
-
 RESULT_FILE_PATH = "/app/results/segmentation_result.png"
 
 
@@ -21,27 +20,54 @@ class ObstacleDetector(Node):
         super().__init__("obstacle_detector_node")
 
         self.processed_once = False
+        self.latest_points = None  
 
-        self.ground_publisher = self.create_publisher(
-            PointCloud2, "/ground_pointcloud", 10
-        )
-        self.obstacle_publisher = self.create_publisher(
-            PointCloud2, "/obstacle_pointcloud", 10
+        self.ground_publisher = self.create_publisher(PointCloud2, "/ground_pointcloud", 10)
+        self.obstacle_publisher = self.create_publisher(PointCloud2, "/obstacle_pointcloud", 10)
+
+        self.sub = self.create_subscription(
+            PointCloud2,
+            "/raw_pointcloud",
+            self.raw_callback,
+            10
         )
 
         os.makedirs(os.path.dirname(RESULT_FILE_PATH), exist_ok=True)
 
-        self.debug_timer = self.create_timer(2.0, self.debug_status)
+        self.process_timer = self.create_timer(1.0, self.check_and_process)
+        self.start_time = self.get_clock().now()
+        self.ros_grace_sec = 3.0
 
-        self.file_timer = self.create_timer(1.0, self.check_and_process_file)
 
-        self.get_logger().info("Obstacle Detector Node initialized.")
 
-    def debug_status(self):
-        publishers = self.count_publishers("/raw_pointcloud")
-        self.get_logger().info(
-            f"[DEBUG] Publishers on /raw_pointcloud: {publishers}, processed_once={self.processed_once}"
-        )
+    def raw_callback(self, msg: PointCloud2):
+        if self.processed_once:
+            return
+
+        pts = self.pc2_to_numpy(msg)
+        if pts is None or len(pts) == 0:
+            return
+
+        self.latest_points = pts
+        self.get_logger().info(f"Received /raw_pointcloud via ROS with {pts.shape[0]} points.")
+
+    def pc2_to_numpy(self, msg: PointCloud2) -> np.ndarray:
+        if msg.width == 0:
+            return np.empty((0, 3), dtype=np.float32)
+
+        point_step = msg.point_step
+        if point_step < 12:
+            self.get_logger().warn(f"Unexpected point_step={point_step}.")
+            return np.empty((0, 3), dtype=np.float32)
+
+        data = np.frombuffer(msg.data, dtype=np.uint8)
+        if len(data) < msg.width * point_step:
+            self.get_logger().warn("PointCloud2 data size is smaller than expected.")
+            return np.empty((0, 3), dtype=np.float32)
+
+        data = data.reshape((msg.width, point_step))
+        xyz = data[:, :12].copy().view(np.float32).reshape((msg.width, 3))
+        return xyz
 
     def numpy_to_pc2(self, points_xyz: np.ndarray, frame_id: str) -> PointCloud2:
         msg = PointCloud2()
@@ -51,89 +77,59 @@ class ObstacleDetector(Node):
         header.frame_id = frame_id
         msg.header = header
 
-        if points_xyz is None or len(points_xyz) == 0:
-            msg.height = 1
-            msg.width = 0
-            msg.is_dense = False
-            msg.is_bigendian = False
-            msg.point_step = 12
-            msg.row_step = 0
-            msg.fields = [
-                PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
-                PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
-                PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
-            ]
-            msg.data = b""
-            return msg
-
-        points_xyz = np.asarray(points_xyz, dtype=np.float32)
-
-        msg.height = 1
-        msg.width = len(points_xyz)
-        msg.is_dense = True
-        msg.is_bigendian = False
-
         msg.fields = [
             PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
             PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
             PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
         ]
-
+        msg.is_bigendian = False
         msg.point_step = 12
+        msg.height = 1
+
+        if points_xyz is None or len(points_xyz) == 0:
+            msg.width = 0
+            msg.is_dense = False
+            msg.row_step = 0
+            msg.data = b""
+            return msg
+
+        points_xyz = np.asarray(points_xyz, dtype=np.float32)
+        msg.width = len(points_xyz)
+        msg.is_dense = True
         msg.row_step = msg.point_step * msg.width
         msg.data = points_xyz.tobytes()
 
         return msg
 
     def process_pointcloud(self, points_xyz: np.ndarray):
-        """
-        מקבל Nx3 array, מבצע RANSAC לזיהוי מישור (ground),
-        מחזיר שני מערכים: ground_points, obstacle_points.
-        """
         if points_xyz is None or len(points_xyz) == 0:
-            self.get_logger().warn("process_pointcloud called with empty cloud.")
             return np.empty((0, 3)), np.empty((0, 3))
 
         pcd = o3d.geometry.PointCloud()
         pcd.points = o3d.utility.Vector3dVector(points_xyz)
 
-        distance_threshold = 0.05
+        distance_threshold = 0.03
         ransac_n = 3
         num_iterations = 1000
 
-        plane_model, inliers = pcd.segment_plane(
+        _, inliers = pcd.segment_plane(
             distance_threshold=distance_threshold,
             ransac_n=ransac_n,
             num_iterations=num_iterations,
         )
 
-        inlier_cloud = pcd.select_by_index(inliers)           
-        outlier_cloud = pcd.select_by_index(inliers, invert=True)  
+        inlier_cloud = pcd.select_by_index(inliers)
+        outlier_cloud = pcd.select_by_index(inliers, invert=True)
 
         inlier_pts = np.asarray(inlier_cloud.points)
         outlier_pts = np.asarray(outlier_cloud.points)
 
-        self.get_logger().info(
-            f"RANSAC found: {len(inlier_pts)} ground pts, {len(outlier_pts)} obstacle pts"
-        )
-
+        self.get_logger().info(f"RANSAC found: {len(inlier_pts)} ground pts, {len(outlier_pts)} obstacle pts")
         return inlier_pts, outlier_pts
 
     def visualize_and_save(self, ground_points, obstacle_points):
-        """
-        Ultra-clean LiDAR neon rendering:
-        - רקע שחור אמיתי
-        - בלי פאנלים אפורים בכלל
-        - נקודות ניאון עם glow
-        - downsampling חכם
-        """
-
-        import matplotlib.pyplot as plt
-        from mpl_toolkits.mplot3d import Axes3D
-
         if ((ground_points is None or len(ground_points) == 0) and
-            (obstacle_points is None or len(obstacle_points) == 0)):
-            self.get_logger().warn("No ground or obstacle points to visualize.")
+                (obstacle_points is None or len(obstacle_points) == 0)):
             return
 
         def clean(arr):
@@ -163,53 +159,58 @@ class ObstacleDetector(Node):
         ax = fig.add_subplot(111, projection="3d")
         ax.set_facecolor("black")
 
-        panels = [ax.w_xaxis, ax.w_yaxis, ax.w_zaxis]
-        for p in panels:
-            p.set_pane_color((0, 0, 0, 0))     
-            p.gridlines.set_color((1, 1, 1, 0.15))
+        pane_gray = (0.45, 0.45, 0.45, 1.0)
+        for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+            axis.pane.set_facecolor(pane_gray)
+            axis.pane.set_edgecolor((1, 1, 1, 0.2))
 
         ax.tick_params(colors="white", labelsize=8)
         ax.xaxis.label.set_color("white")
         ax.yaxis.label.set_color("white")
         ax.zaxis.label.set_color("white")
         ax.grid(False)
-
-        def glow(points, color, size, label=None):
+        def glow(points, color, base_size, label=None, strong=False):
             if points is None:
                 return
-            ax.scatter(points[:,0], points[:,1], points[:,2],
-                       s=size*6, c=color, alpha=0.05, edgecolors="none")
-            ax.scatter(points[:,0], points[:,1], points[:,2],
-                       s=size*3, c=color, alpha=0.22, edgecolors="none")
-            ax.scatter(points[:,0], points[:,1], points[:,2],
-                       s=size, c=color, alpha=1.0, edgecolors="none", label=label)
 
-        glow(gnd, "#00ff99", 10, "Ground")
+            if strong:
+                ax.scatter(points[:,0], points[:,1], points[:,2],
+                        s=base_size*8, c=color, alpha=0.06, edgecolors="none", depthshade=False)
+                ax.scatter(points[:,0], points[:,1], points[:,2],
+                        s=base_size*3, c=color, alpha=0.20, edgecolors="none", depthshade=False)
+                ax.scatter(points[:,0], points[:,1], points[:,2],
+                        s=base_size,   c=color, alpha=0.95, edgecolors="none", depthshade=False, label=label)
+            else:
+                ax.scatter(points[:,0], points[:,1], points[:,2],
+                        s=base_size, c=color, alpha=0.45, edgecolors="none", depthshade=False, label=label)
 
-        glow(obs, "#ff4b9b", 13, "Obstacles")
-        if obs is not None:
-            ax.scatter(obs[:,0], obs[:,1], obs[:,2],
-                       s=10, facecolors="none", edgecolors="white", linewidths=0.25, alpha=0.6)
+        gnd = down(ground_points, 4000)     
+        obs = down(obstacle_points, 12000) 
+
+        glow(gnd, "#00ffc3", 6,  "Ground", strong=False)
+        glow(obs, "#ff4b4b", 10, "Obstacles", strong=True)
+
 
         allpts = []
-        if gnd is not None: allpts.append(gnd)
-        if obs is not None: allpts.append(obs)
+        if gnd is not None:
+            allpts.append(gnd)
+        if obs is not None:
+            allpts.append(obs)
         allpts = np.vstack(allpts)
 
-        if len(allpts) > 0:
-            mins = np.nanmin(allpts, axis=0)
-            maxs = np.nanmax(allpts, axis=0)
-            ctr  = (mins + maxs) / 2
-            rng  = (maxs - mins).max() * 0.6
+        mins = np.nanmin(allpts, axis=0)
+        maxs = np.nanmax(allpts, axis=0)
+        ctr = (mins + maxs) / 2
+        rng = (maxs - mins).max() * 0.6
 
-            ax.set_xlim(ctr[0] - rng, ctr[0] + rng)
-            ax.set_ylim(ctr[1] - rng, ctr[1] + rng)
-            ax.set_zlim(ctr[2] - rng, ctr[2] + rng)
+        ax.set_xlim(ctr[0] - rng, ctr[0] + rng)
+        ax.set_ylim(ctr[1] - rng, ctr[1] + rng)
+        ax.set_zlim(ctr[2] - rng, ctr[2] + rng)
 
-            try:
-                ax.set_box_aspect((1,1,1))
-            except:
-                pass
+        try:
+            ax.set_box_aspect((1, 1, 1))
+        except Exception:
+            pass
 
         ax.set_title("LiDAR Segmentation Result", color="white", fontsize=15, pad=14)
         ax.view_init(elev=22, azim=34)
@@ -224,32 +225,33 @@ class ObstacleDetector(Node):
         plt.savefig(RESULT_FILE_PATH, dpi=260, facecolor="black")
         plt.close(fig)
 
-        self.get_logger().info(
-            f"SUCCESS: Ultra-dark neon LiDAR visualization saved → {RESULT_FILE_PATH}"
-        )
+        self.get_logger().info(f"Saved visualization → {RESULT_FILE_PATH}")
 
-    def check_and_process_file(self):
-        """בודק אם קיים קובץ ה-NPY המשותף, וכשיש – מעבד פעם אחת."""
+    def check_and_process(self):
+        elapsed = (self.get_clock().now() - self.start_time).nanoseconds / 1e9
+        if (self.latest_points is None or len(self.latest_points) == 0) and elapsed < self.ros_grace_sec:
+            return
+
         if self.processed_once:
             return
 
-        if not os.path.exists(SHARED_NPY_PATH):
-            self.get_logger().info(
-                f"Waiting for shared file: {SHARED_NPY_PATH}"
-            )
+        points_xyz = None
+        source = None
+
+        if self.latest_points is not None and len(self.latest_points) > 0:
+            points_xyz = self.latest_points
+            source = "ROS topic /raw_pointcloud"
+        elif os.path.exists(SHARED_NPY_PATH):
+            try:
+                points_xyz = np.load(SHARED_NPY_PATH)
+                source = "shared NPY fallback"
+            except Exception as e:
+                self.get_logger().warn(f"Failed loading NPY fallback: {e}")
+                return
+        else:
             return
 
-        try:
-            self.get_logger().info(
-                f"Found shared file, loading: {SHARED_NPY_PATH}"
-            )
-            points_xyz = np.load(SHARED_NPY_PATH)
-            self.get_logger().info(
-                f"Loaded shared numpy cloud with shape {points_xyz.shape}"
-            )
-        except Exception as e:
-            self.get_logger().error(f"Failed to load NPY: {e}")
-            return
+        self.get_logger().info(f"Processing pointcloud from: {source}")
 
         ground, obstacles = self.process_pointcloud(points_xyz)
 
@@ -258,24 +260,22 @@ class ObstacleDetector(Node):
 
         self.visualize_and_save(ground, obstacles)
 
-        self.get_logger().info("Processing complete from shared file.")
         self.processed_once = True
-        self.get_logger().info("Shutting down node automatically.")
+        self.get_logger().info("Processing complete. Shutting down detector.")
         rclpy.shutdown()
-
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = ObstacleDetector()
-
     try:
         rclpy.spin(node)
     except rclpy.executors.ExternalShutdownException:
         pass
     finally:
         node.destroy_node()
-
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

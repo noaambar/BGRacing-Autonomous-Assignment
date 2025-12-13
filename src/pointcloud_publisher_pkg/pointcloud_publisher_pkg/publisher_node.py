@@ -15,25 +15,21 @@ class PointCloudPublisher(Node):
     def __init__(self):
         super().__init__("pointcloud_publisher_node")
 
-        self.publisher_ = self.create_publisher(
-            PointCloud2, "/raw_pointcloud", 10
-        )
+        self.publisher_ = self.create_publisher(PointCloud2, "/raw_pointcloud", 10)
+
+        self.points_xyz = None
 
         if not os.path.exists(INPUT_PCD_PATH):
             self.get_logger().error(f"PCD file not found: {INPUT_PCD_PATH}")
-            self.points_xyz = None
         else:
             pcd = o3d.io.read_point_cloud(INPUT_PCD_PATH)
             self.points_xyz = np.asarray(pcd.points, dtype=np.float32)
-            self.get_logger().info(
-                f"Loaded PCD with {self.points_xyz.shape[0]} points."
-            )
+            self.get_logger().info(f"Loaded PCD with {self.points_xyz.shape[0]} points.")
 
             os.makedirs(os.path.dirname(SHARED_NPY_PATH), exist_ok=True)
             np.save(SHARED_NPY_PATH, self.points_xyz)
-            self.get_logger().info(
-                f"Saved shared numpy file to: {SHARED_NPY_PATH}"
-            )
+
+        self.published_once = False
 
         self.timer = self.create_timer(1.0, self.timer_callback)
 
@@ -78,11 +74,22 @@ class PointCloudPublisher(Node):
         return msg
 
     def timer_callback(self):
+        if self.published_once:
+            return
+
         if self.points_xyz is None:
             return
+
+        if self.count_subscribers("/raw_pointcloud") == 0:
+            self.get_logger().info("Waiting for subscriber on /raw_pointcloud...")
+            return
+
         msg = self.numpy_to_pc2(self.points_xyz, "lidar_frame")
         self.publisher_.publish(msg)
-        self.get_logger().info("Published /raw_pointcloud")
+        self.get_logger().info("Published /raw_pointcloud (once). Shutting down publisher.")
+
+        self.published_once = True
+        rclpy.shutdown()
 
 
 def main(args=None):
@@ -94,7 +101,9 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
+
 
 
 if __name__ == "__main__":
